@@ -1,0 +1,5 @@
+# Unity meta files are TRACKED here on purpose: two games mount this folder, and a
+# GUID that differs between them is a prefab reference that resolves in one project
+# and not the other.
+.DS_Store
+**/.DS_Store

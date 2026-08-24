@@ -1,0 +1,674 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.EnhancedTouch;
+using UnityEngine.UIElements;
+using ETouch = UnityEngine.InputSystem.EnhancedTouch.Touch;
+using ETouchPhase = UnityEngine.InputSystem.TouchPhase;
+
+namespace ArcadeControls
+{
+    /// <summary>
+    /// First-person controls for a host with no keyboard: a floating stick to walk
+    /// with, a drag to look with, and a row of buttons.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>It knows nothing about any game.</b> No scene, no player, no camera — it
+    /// reads fingers and publishes <see cref="Move"/>, <see cref="LookPixels"/> and
+    /// <see cref="Sprint"/>, and the host decides what those mean. That is what lets
+    /// one copy serve a starship and a hedge maze, and it is the reason the buttons
+    /// arrive as an <see cref="Button"/> list rather than being named here.
+    /// </para>
+    /// <para>
+    /// <b>Everything a thumb touches is measured in CENTIMETRES, not pixels.</b>
+    /// This is the whole difference between controls that transfer between devices
+    /// and controls that have to be re-tuned for each one. A stick sized as a
+    /// fraction of the screen is a different stick on a phone and a tablet even
+    /// though the thumb is the same thumb; a look sensitivity in degrees-per-pixel
+    /// turns four times faster on a 326 ppi phone than on a 96 ppi monitor for the
+    /// same movement of the hand. Both were true of the first version of this and
+    /// both are why it felt wrong.
+    /// </para>
+    /// <para>
+    /// <b>Drag to look, stick to walk — deliberately not two sticks.</b> A look
+    /// stick turns at a rate and has to be tuned against the frame; a drag is a
+    /// displacement, which is what a mouse delta is, so a host can put it through
+    /// whatever clamp it already applies to the mouse and inherit that reasoning.
+    /// </para>
+    /// </remarks>
+    public sealed class TouchSticks
+    {
+        // ── What the host reads ───────────────────────────────────────────────
+
+        /// <summary>Where the walk stick is pushed: x = strafe, y = forward, -1..1.</summary>
+        public Vector2 Move { get; private set; }
+
+        /// <summary>
+        /// This frame's look drag, already scaled to the host's own units by
+        /// <see cref="LookGain"/> — feed it wherever a mouse delta goes.
+        /// </summary>
+        public Vector2 LookPixels { get; private set; }
+
+        /// <summary>Is the stick pushed far enough over to be a run?</summary>
+        public bool Sprint { get; private set; }
+
+        /// <summary>Is there a touchscreen to control this with?</summary>
+        /// <remarks>
+        /// <para>
+        /// <b>The device first, because it is the true answer</b> — a desktop with a
+        /// touch monitor has fingers and no mobile platform define, and a phone
+        /// simulator is a desktop process that genuinely reports a touchscreen.
+        /// </para>
+        /// <para>
+        /// <b>And the platform as a backstop, because the device can be LATE.</b>
+        /// Hosts ask this once, while building their HUD, and a <c>Touchscreen</c> is
+        /// registered by the input backend rather than existing from the first frame.
+        /// Losing that race on a phone does not degrade — it builds no controls at
+        /// all, for the whole session, on the one host that has nothing else.
+        /// </para>
+        /// </remarks>
+        public static bool Present
+        {
+            get { return Touchscreen.current != null || Application.isMobilePlatform; }
+        }
+
+        // ── The physical constants, which are the feel ────────────────────────
+
+        /// <summary>Dots per centimetre on this screen.</summary>
+        /// <remarks>
+        /// A device that declines to report its DPI is assumed to be a 160 dpi phone,
+        /// which is the low end — guessing low makes controls slightly large rather
+        /// than unusably small, and only one of those can be recovered from by a
+        /// player.
+        /// </remarks>
+        public static float DotsPerCm
+        {
+            get { return (Screen.dpi > 1f ? Screen.dpi : 160f) / 2.54f; }
+        }
+
+        /// <summary>Screen diagonal in inches, for telling a phone from a tablet.</summary>
+        public static float DiagonalInches
+        {
+            get
+            {
+                float dpi = Screen.dpi > 1f ? Screen.dpi : 160f;
+                return Mathf.Sqrt(Screen.width * (float)Screen.width
+                                + Screen.height * (float)Screen.height) / dpi;
+            }
+        }
+
+        /// <summary>Is this a tablet rather than a phone?</summary>
+        public static bool Tablet
+        {
+            get { return DiagonalInches >= 6.5f; }
+        }
+
+        //[[ HOW FAR THE THUMB TRAVELS FOR FULL SPEED, and 1.35 cm is a measurement
+        //   rather than a preference: it is about the reach of a thumb pivoting at
+        //   its own knuckle without the hand moving on the device, which is the
+        //   gesture a stick has to live inside. The first version used a sixth of
+        //   the short screen edge, which is 1.08 cm on an iPhone 11 and 2.6 cm on a
+        //   12.9" iPad -- one twitchy, the other unreachable, from one line of code
+        //   that looks resolution-independent and is not. ]]
+        private const float StickReachCm = 1.35f;
+
+        //[[ Under this, a finger is holding still rather than pushing. Small: the
+        //   stick FLOATS to where the thumb lands, so its centre is already where
+        //   the player meant, and a large dead zone there costs precision without
+        //   buying anything. ]]
+        private const float StickDeadCm = 0.16f;
+
+        //[[ How far the view turns for a centimetre of drag. 32 deg/cm puts a half
+        //   turn in a 5.6 cm swipe -- about a third of the long edge of a phone,
+        //   which is one comfortable thumb sweep.
+        //
+        //   THE FIRST VERSION HAD NO SUCH NUMBER and simply handed raw pixels to the
+        //   host's mouse sensitivity. On a 326 ppi screen that is 128 dots per
+        //   centimetre against a mouse's 38, so the ship turned at roughly a third
+        //   of the intended rate and the only cure available to a player was to keep
+        //   swiping. Sensitivity belongs in units of the hand. ]]
+        private const float LookDegreesPerCm = 32f;
+
+        //[[ A tap is not a drag. Below this the finger has not moved enough to mean
+        //   a turn, and without it every button press and every attempt to start the
+        //   stick nudges the view a degree or two -- which reads as drift, and drift
+        //   in a first-person view reads as the game being broken. ]]
+        private const float LookDeadCm = 0.12f;
+
+        //[[ Sprint engages high and releases lower, because a thumb held at the edge
+        //   of a stick wanders by a few percent and a single threshold makes that
+        //   wander audible: the pace flickers between walk and run several times a
+        //   second while the player is doing nothing at all. ]]
+        private const float SprintOn = 0.88f;
+        private const float SprintOff = 0.72f;
+
+        /// <summary>
+        /// Makes an authored-for-desktop panel legible in a hand.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <b>The HUD was authored in pixels for a 1200×800 window</b>, and
+        /// <c>ShipHudPanel</c> is <c>ConstantPixelSize</c>, which means one UI pixel
+        /// is one SCREEN pixel wherever it lands. On the desktop those agree. On an
+        /// iPhone 11 the screen is 1792×828 physical pixels at 326 ppi, so the
+        /// HUD's 9 px labels render nine dots tall — about 0.7 mm, which is not
+        /// small text, it is a grey line.
+        /// </para>
+        /// <para>
+        /// <b>ScaleWithScreenSize, and a reference resolution well under the
+        /// authored one.</b> Scaling alone only preserves the desktop's proportions,
+        /// and the desktop's proportions are what is wrong: a 9 px caption is fine
+        /// on a monitor an arm away in a 1200 px window and is not fine occupying
+        /// 0.5% of a phone held at reading distance. Quoting a SMALLER screen than
+        /// the art assumes is what makes everything bigger, in one number, without
+        /// touching a stylesheet or re-authoring a layout.
+        /// </para>
+        /// <para>
+        /// <b>Not ConstantPhysicalSize</b>, which is the mode this obviously wants
+        /// and is a trap here: it scales by DPI and ignores the reference
+        /// resolution, so at 326 ppi the layout would be asked for 3.4× its authored
+        /// size — some 4,000 logical pixels wide on a screen that has 1,792. A
+        /// fixed-reference layout overflows rather than enlarges.
+        /// </para>
+        /// </remarks>
+        public static void FitPanel(PanelSettings panel)
+        {
+            if (panel == null)
+            {
+                return;
+            }
+            panel.scaleMode = PanelScaleMode.ScaleWithScreenSize;
+            panel.screenMatchMode = PanelScreenMatchMode.MatchWidthOrHeight;
+            //[[ Halfway, because the ship's HUD hangs things off all four edges --
+            //   the readout top-left, the compass across the top, the minimap
+            //   bottom-right. Matching width alone lets a tall screen crop the
+            //   bottom row; matching height alone lets a wide one crop the compass. ]]
+            panel.match = 0.5f;
+            panel.referenceResolution = Tablet
+                ? new Vector2Int(1000, 660)
+                : new Vector2Int(760, 430);
+            Debug.Log($"[TouchSticks] panel fitted: {(Tablet ? "tablet" : "phone")}, "
+                    + $"{DiagonalInches:0.0}\" at {Screen.dpi:0} dpi, "
+                    + $"reference {panel.referenceResolution.x}×{panel.referenceResolution.y}.");
+        }
+
+        /// <summary>
+        /// What to multiply a raw finger drag by, given the host's own
+        /// degrees-per-pixel, so that the view turns <see cref="LookDegreesPerCm"/>
+        /// per centimetre of thumb.
+        /// </summary>
+        /// <remarks>
+        /// Handed the host's sensitivity rather than replacing it, so a host keeps
+        /// whatever clamping and smoothing it already applies to a mouse and this
+        /// only fixes the units. A host with no such number passes 1.
+        /// </remarks>
+        public static float LookGain(float hostDegreesPerPixel)
+        {
+            float wantDegreesPerDot = LookDegreesPerCm / DotsPerCm;
+            return wantDegreesPerDot / Mathf.Max(0.0001f, hostDegreesPerPixel);
+        }
+
+        private float Reach { get { return StickReachCm * DotsPerCm; } }
+        private float Dead { get { return StickDeadCm * DotsPerCm; } }
+
+        // ── State ─────────────────────────────────────────────────────────────
+
+        private readonly VisualElement _root;
+        private readonly float _lookGain;
+        private VisualElement _stickBase;
+        private VisualElement _stickKnob;
+        private VisualElement _buttonRow;
+        private readonly List<UnityEngine.UIElements.Button> _buttons =
+            new List<UnityEngine.UIElements.Button>();
+
+        private int _moveFinger = -1;
+        private int _lookFinger = -1;
+        private Vector2 _moveOrigin;
+        private Vector2 _lookLast;
+        private Vector2 _lookCarry;
+        private bool _lookMoved;
+
+        /// <summary>One on-screen button: what it says, and what it does.</summary>
+        public struct Button
+        {
+            public string Label;
+            public Action Do;
+        }
+
+        /// <param name="panelRoot">The UI Toolkit root the controls are added to.</param>
+        /// <param name="buttons">Rows to show, in order. Ones with no action are skipped.</param>
+        /// <param name="hostDegreesPerPixel">
+        /// What the host turns the view by, per pixel of mouse movement — used only
+        /// to put <see cref="LookPixels"/> into the host's own units. Pass 1 if the
+        /// host has no such number.
+        /// </param>
+        public TouchSticks(VisualElement panelRoot, IList<Button> buttons,
+                           float hostDegreesPerPixel)
+        {
+            _root = panelRoot;
+            _lookGain = LookGain(hostDegreesPerPixel);
+            //[[ Enabled here rather than assumed: `activeTouches` is empty and stays
+            //   empty until Enhanced Touch is switched on, and nothing says so. ]]
+            EnhancedTouchSupport.Enable();
+            BuildVisuals(buttons);
+            Debug.Log($"[TouchSticks] {(Tablet ? "tablet" : "phone")} "
+                    + $"{DiagonalInches:0.0}\" at {Screen.dpi:0} dpi · "
+                    + $"stick {Reach:0} px · look gain {_lookGain:0.00}");
+        }
+
+        /// <summary>Reads the fingers. Call once a frame, before movement.</summary>
+        public void Tick()
+        {
+            //[[ Cleared every frame: a drag that ends between two calls would
+            //   otherwise leave its last delta standing and the view would creep. ]]
+            LookPixels = Vector2.zero;
+            if (!EnhancedTouchSupport.enabled)
+            {
+                return;
+            }
+
+            foreach (ETouch t in ETouch.activeTouches)
+            {
+                int id = t.touchId;
+                Vector2 at = t.screenPosition;
+                switch (t.phase)
+                {
+                    case ETouchPhase.Began:
+                        //[[ A finger that lands on a button belongs to the button.
+                        //   Without this the tap also starts a look drag, and the
+                        //   view lurches every time a door is opened. ]]
+                        if (OverButtons(at))
+                        {
+                            break;
+                        }
+                        if (at.x < Screen.width * 0.5f && _moveFinger == -1)
+                        {
+                            _moveFinger = id;
+                            _moveOrigin = at;
+                            PlaceStick(at);
+                        }
+                        else if (at.x >= Screen.width * 0.5f && _lookFinger == -1)
+                        {
+                            _lookFinger = id;
+                            _lookLast = at;
+                            _lookCarry = Vector2.zero;
+                            _lookMoved = false;
+                        }
+                        break;
+
+                    case ETouchPhase.Moved:
+                    case ETouchPhase.Stationary:
+                        if (id == _moveFinger)
+                        {
+                            Push(at - _moveOrigin);
+                        }
+                        else if (id == _lookFinger)
+                        {
+                            Drag(at);
+                        }
+                        break;
+
+                    case ETouchPhase.Ended:
+                    case ETouchPhase.Canceled:
+                        if (id == _moveFinger)
+                        {
+                            EndMove();
+                        }
+                        else if (id == _lookFinger)
+                        {
+                            _lookFinger = -1;
+                        }
+                        break;
+                }
+            }
+        }
+
+        /// <summary>Drops every finger — for a pause, a menu, a scene change.</summary>
+        public void Release()
+        {
+            EndMove();
+            _lookFinger = -1;
+            LookPixels = Vector2.zero;
+        }
+
+        /// <summary>Shows or hides the controls, dropping any finger on the way out.</summary>
+        public void Show(bool on)
+        {
+            if (_stickBase != null)
+            {
+                _stickBase.style.display = on ? DisplayStyle.Flex : DisplayStyle.None;
+            }
+            if (_buttonRow != null)
+            {
+                _buttonRow.style.display = on ? DisplayStyle.Flex : DisplayStyle.None;
+            }
+            if (!on)
+            {
+                Release();
+            }
+        }
+
+        /// <summary>Lights a button up while its action would do something.</summary>
+        public void Highlight(string label, bool on)
+        {
+            if (_buttonRow == null)
+            {
+                return;
+            }
+            foreach (UnityEngine.UIElements.Button b in
+                     _buttonRow.Query<UnityEngine.UIElements.Button>().ToList())
+            {
+                if (b.text != label)
+                {
+                    continue;
+                }
+                b.style.backgroundColor = on
+                    ? new Color(0.95f, 0.55f, 0.15f, 0.80f)
+                    : new Color(0f, 0f, 0f, 0.38f);
+                Border(b, on ? new Color(1f, 0.82f, 0.55f, 0.95f)
+                             : new Color(1f, 1f, 1f, 0.38f), 2f);
+                return;
+            }
+        }
+
+        // ── Reading a finger ──────────────────────────────────────────────────
+
+        private void Push(Vector2 delta)
+        {
+            float mag = delta.magnitude;
+            if (mag < Dead)
+            {
+                Move = Vector2.zero;
+                Sprint = false;
+                Knob(Vector2.zero);
+                return;
+            }
+            //[[ Remapped FROM the dead zone, so the first millimetre past it is a
+            //   crawl rather than a jump to a quarter speed. ]]
+            float amount = Mathf.Clamp01((Mathf.Min(mag, Reach) - Dead) / (Reach - Dead));
+
+            //[[ Eased, because the useful half of a walk stick is the slow half.
+            //   Squaring is too much -- it makes the first two thirds of the travel
+            //   feel dead -- and linear gives no fine control at all when the whole
+            //   range is thirteen millimetres. 1.4 is the compromise, and it leaves
+            //   full deflection at exactly full speed, which linear also does and a
+            //   normalised curve would not. ]]
+            float eased = Mathf.Pow(amount, 1.4f);
+
+            Vector2 dir = delta / mag;
+            Move = dir * eased;
+            Sprint = amount >= (Sprint ? SprintOff : SprintOn);
+            Knob(dir * Mathf.Min(mag, Reach));
+        }
+
+        private void Drag(Vector2 at)
+        {
+            Vector2 step = at - _lookLast;
+            _lookLast = at;
+
+            //[[ THE DEAD ZONE IS SPENT ONCE, not applied per frame.
+            //
+            //   Dropping every step below the threshold would throw away a slow
+            //   deliberate turn entirely -- a finger moving two dots a frame never
+            //   clears it, and the view simply refuses to move. So the distance is
+            //   ACCUMULATED while it is small, and once the gesture has proven
+            //   itself the carried remainder is released and every later step
+            //   passes straight through. A tap turns nothing; a slow drag turns
+            //   slowly, which is the point of a slow drag. ]]
+            if (!_lookMoved)
+            {
+                _lookCarry += step;
+                if (_lookCarry.magnitude < LookDeadCm * DotsPerCm)
+                {
+                    return;
+                }
+                _lookMoved = true;
+                step = _lookCarry;
+                _lookCarry = Vector2.zero;
+            }
+
+            LookPixels += step * _lookGain;
+        }
+
+        private void EndMove()
+        {
+            _moveFinger = -1;
+            Move = Vector2.zero;
+            Sprint = false;
+            Knob(Vector2.zero);
+            if (_stickBase != null)
+            {
+                float reach = Reach * PanelScale;
+                _stickBase.style.top = StyleKeyword.Null;
+                _stickBase.style.left = reach * 0.6f;
+                _stickBase.style.bottom = reach * 0.6f;
+                _stickBase.style.opacity = 0.30f;
+            }
+        }
+
+        // ── The visuals ───────────────────────────────────────────────────────
+
+        private void BuildVisuals(IList<Button> buttons)
+        {
+            if (_root == null)
+            {
+                return;
+            }
+
+            _stickBase = new VisualElement { name = "touch-stick", pickingMode = PickingMode.Ignore };
+            _stickBase.style.position = Position.Absolute;
+            _stickBase.style.backgroundColor = new Color(1f, 1f, 1f, 0.06f);
+            Border(_stickBase, new Color(1f, 1f, 1f, 0.30f), 2f);
+            _stickBase.style.opacity = 0.30f;
+
+            _stickKnob = new VisualElement { name = "touch-knob", pickingMode = PickingMode.Ignore };
+            _stickKnob.style.position = Position.Absolute;
+            _stickKnob.style.backgroundColor = new Color(1f, 1f, 1f, 0.24f);
+            Border(_stickKnob, new Color(1f, 1f, 1f, 0.48f), 2f);
+            _stickBase.Add(_stickKnob);
+            _root.Add(_stickBase);
+
+            if (buttons != null)
+            {
+                _buttonRow = new VisualElement { name = "touch-buttons" };
+                _buttonRow.style.position = Position.Absolute;
+                _buttonRow.style.flexDirection = FlexDirection.Row;
+                foreach (Button b in buttons)
+                {
+                    if (b.Do == null)
+                    {
+                        continue;
+                    }
+                    var el = new UnityEngine.UIElements.Button(() => b.Do()) { text = b.Label };
+                    el.style.paddingLeft = 0f;
+                    el.style.paddingRight = 0f;
+                    el.style.backgroundColor = new Color(0f, 0f, 0f, 0.38f);
+                    el.style.color = new Color(1f, 1f, 1f, 0.88f);
+                    el.style.unityTextAlign = TextAnchor.MiddleCenter;
+                    Border(el, new Color(1f, 1f, 1f, 0.38f), 2f);
+                    _buttons.Add(el);
+                    _buttonRow.Add(el);
+                }
+                if (_buttons.Count > 0)
+                {
+                    _root.Add(_buttonRow);
+                }
+                else
+                {
+                    _buttonRow = null;
+                }
+            }
+
+            //[[ SIZED FROM A GEOMETRY CALLBACK, NOT FROM THE CONSTRUCTOR, and the
+            //   difference is a bug this had.
+            //
+            //   Every measurement here is physical -- centimetres of thumb, turned
+            //   into SCREEN pixels by the display's DPI. UI Toolkit lays out in
+            //   PANEL points, and the two are the same number only while the panel
+            //   is ConstantPixelSize at scale 1. The moment a host scales its panel
+            //   to make an authored-for-desktop HUD legible in a hand -- which is
+            //   exactly what a touch host does -- they diverge by that scale factor,
+            //   and a stick built in screen pixels comes out twice the size it was
+            //   asked for.
+            //
+            //   The conversion needs `worldBound`, which is zero until the panel has
+            //   laid out at least once, so it cannot be done in the constructor at
+            //   all. Doing it on the event also means a rotation or a resize
+            //   re-measures rather than keeping a landscape stick on a portrait
+            //   screen. ]]
+            _root.RegisterCallback<GeometryChangedEvent>(_ => ApplySizes());
+            ApplySizes();
+        }
+
+        /// <summary>
+        /// Puts the physical sizes onto the elements, in the panel's own units.
+        /// </summary>
+        private void ApplySizes()
+        {
+            if (_stickBase == null)
+            {
+                return;
+            }
+            //[[ Panel points per screen pixel. Before the first layout this is 1,
+            //   which is wrong but harmless -- the callback runs again with the real
+            //   number the moment there is one. ]]
+            float s = PanelScale;
+            float reach = Reach * s;
+            float d = reach * 2f;
+
+            _stickBase.style.width = d;
+            _stickBase.style.height = d;
+            Round(_stickBase, d);
+            if (_moveFinger == -1)
+            {
+                _stickBase.style.top = StyleKeyword.Null;
+                _stickBase.style.left = reach * 0.6f;
+                _stickBase.style.bottom = reach * 0.6f;
+            }
+
+            float k = reach * 0.78f;
+            _stickKnob.style.width = k;
+            _stickKnob.style.height = k;
+            _stickKnob.style.left = reach - k * 0.5f;
+            _stickKnob.style.top = reach - k * 0.5f;
+            Round(_stickKnob, k);
+
+            if (_buttonRow == null)
+            {
+                return;
+            }
+            _buttonRow.style.right = reach * 0.6f;
+            _buttonRow.style.bottom = reach * 0.6f;
+            //[[ A centimetre across at minimum: the size a finger hits without
+            //   looking, and the number every platform's own guidance lands on. A
+            //   fraction of the screen gets it wrong on a phone and on a tablet in
+            //   opposite directions. ]]
+            float w = Mathf.Max(1.0f * DotsPerCm * s, reach * 1.05f);
+            foreach (UnityEngine.UIElements.Button el in _buttons)
+            {
+                el.style.width = w;
+                el.style.height = w;
+                el.style.marginLeft = w * 0.18f;
+                el.style.fontSize = Mathf.Max(11f, w * 0.26f);
+                Round(el, w);
+            }
+        }
+
+        /// <summary>Is this touch inside the button row, which owns its own taps?</summary>
+        private bool OverButtons(Vector2 screenPoint)
+        {
+            if (_buttonRow == null)
+            {
+                return false;
+            }
+            Rect r = _buttonRow.worldBound;
+            if (r.width < 1f)
+            {
+                return false;
+            }
+            Vector2 p = ToPanel(screenPoint);
+            //[[ Grown by a few millimetres: a finger that lands just outside a button
+            //   still meant the button, and would otherwise start a look drag whose
+            //   first delta is the whole width of the tap. ]]
+            float slop = 0.35f * DotsPerCm * PanelScale;
+            r.xMin -= slop;
+            r.yMin -= slop;
+            r.xMax += slop;
+            r.yMax += slop;
+            return r.Contains(p);
+        }
+
+        private void PlaceStick(Vector2 screenPoint)
+        {
+            if (_stickBase == null)
+            {
+                return;
+            }
+            Vector2 p = ToPanel(screenPoint);
+            float d = _stickBase.worldBound.width > 1f
+                ? _stickBase.worldBound.width
+                : Reach * PanelScale * 2f;
+            _stickBase.style.bottom = StyleKeyword.Null;
+            _stickBase.style.left = p.x - d * 0.5f;
+            _stickBase.style.top = p.y - d * 0.5f;
+            _stickBase.style.opacity = 0.85f;
+        }
+
+        private void Knob(Vector2 screenOffset)
+        {
+            if (_stickKnob == null)
+            {
+                return;
+            }
+            //[[ Y flips: the screen counts up and the panel counts down. ]]
+            float s = PanelScale;
+            _stickKnob.style.translate = new StyleTranslate(
+                new Translate(screenOffset.x * s, -screenOffset.y * s));
+        }
+
+        /// <summary>Screen pixels (bottom-left origin) → panel points (top-left).</summary>
+        private Vector2 ToPanel(Vector2 screenPoint)
+        {
+            Rect root = _root != null ? _root.worldBound : Rect.zero;
+            if (root.width < 1f || root.height < 1f)
+            {
+                return screenPoint;
+            }
+            float sx = root.width / Mathf.Max(1f, Screen.width);
+            float sy = root.height / Mathf.Max(1f, Screen.height);
+            return new Vector2(screenPoint.x * sx, (Screen.height - screenPoint.y) * sy);
+        }
+
+        /// <summary>Panel points per screen pixel — 1 unless the panel scales.</summary>
+        private float PanelScale
+        {
+            get
+            {
+                Rect root = _root != null ? _root.worldBound : Rect.zero;
+                return root.width < 1f ? 1f : root.width / Mathf.Max(1f, Screen.width);
+            }
+        }
+
+        private static void Round(VisualElement el, float d)
+        {
+            el.style.borderTopLeftRadius = d;
+            el.style.borderTopRightRadius = d;
+            el.style.borderBottomLeftRadius = d;
+            el.style.borderBottomRightRadius = d;
+        }
+
+        private static void Border(VisualElement el, Color c, float w)
+        {
+            el.style.borderTopColor = c;
+            el.style.borderBottomColor = c;
+            el.style.borderLeftColor = c;
+            el.style.borderRightColor = c;
+            el.style.borderTopWidth = w;
+            el.style.borderBottomWidth = w;
+            el.style.borderLeftWidth = w;
+            el.style.borderRightWidth = w;
+        }
+    }
+}
