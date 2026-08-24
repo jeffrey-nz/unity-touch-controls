@@ -248,6 +248,41 @@ namespace ArcadeControls
         private float Reach { get { return StickReachCm * DotsPerCm; } }
         private float Dead { get { return StickDeadCm * DotsPerCm; } }
 
+        /// <summary>
+        /// How far in from each screen edge the controls must stay, in panel points.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <b>A ring at a fixed inset lands under the home indicator.</b> An iPhone's
+        /// usable rectangle is not its screen: a notch takes a bite out of the top
+        /// and the home indicator owns a strip along the bottom, which is exactly
+        /// where a thumb stick rests. A control there is not merely close to the
+        /// edge — the system swallows the gesture, so the stick intermittently does
+        /// nothing and the player cannot tell why.
+        /// </para>
+        /// <para>
+        /// Borrowed from maze, which had it right before this module existed and is
+        /// the reason to read a shipped implementation before replacing it.
+        /// </para>
+        /// </remarks>
+        private Vector4 SafeInset
+        {
+            get
+            {
+                Rect sa = Screen.safeArea;
+                if (sa.width < 1f || sa.height < 1f)
+                {
+                    return Vector4.zero;
+                }
+                float s = PanelScale;
+                return new Vector4(
+                    sa.xMin * s,                          // left
+                    (Screen.width - sa.xMax) * s,         // right
+                    sa.yMin * s,                          // bottom
+                    (Screen.height - sa.yMax) * s);       // top
+            }
+        }
+
         // ── State ─────────────────────────────────────────────────────────────
 
         private readonly VisualElement _root;
@@ -339,6 +374,27 @@ namespace ArcadeControls
 
         private bool _adopted;
 
+        /// <summary>
+        /// A band across the top of the screen, as a fraction of its height, where a
+        /// touch belongs to the HUD rather than to these controls.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <b>A tap on a HUD button must not also start a look drag.</b> UI Toolkit
+        /// gives the button its click and this class sees the same finger go down,
+        /// so without a guard the view lurches by the width of the tap every time
+        /// somebody opens the map. Maze found this and fixed it with a 15% band
+        /// before this module existed.
+        /// </para>
+        /// <para>
+        /// A fraction rather than a rectangle, because the host's HUD is laid out in
+        /// its own units and asking it for a rectangle every frame is a coupling
+        /// this class exists to avoid. Zero disables the band, which is right for a
+        /// HUD with nothing tappable along the top.
+        /// </para>
+        /// </remarks>
+        public float HudBandTop { get; set; }
+
         /// <param name="look">Swipe to turn, or a second stick.</param>
         public TouchSticks(VisualElement panelRoot, IList<Button> buttons,
                            float hostDegreesPerPixel, LookStyle look)
@@ -366,6 +422,25 @@ namespace ArcadeControls
                 return;
             }
 
+            //[[ A MOUSE STANDS IN FOR A FINGER WHEN THERE IS NO FINGER, and this is
+            //   the difference between controls that can be tested and controls that
+            //   can only be shipped.
+            //
+            //   Touch controls are invisible to every desktop workflow: Play mode, a
+            //   headless capture, an automated walk. The whole of this class was
+            //   written for zombie-escape's phone build and could not be exercised
+            //   once before it was on a device, because the Simulator refuses
+            //   synthesised taps and a batchmode Editor has no fingers. Maze had
+            //   this from the start and it is the single most useful thing it had.
+            //
+            //   Ids well outside the range a real touch uses, so the two paths can
+            //   share every branch below without a mode flag. ]]
+            if (ETouch.activeTouches.Count == 0)
+            {
+                Mouse();
+                return;
+            }
+
             foreach (ETouch t in ETouch.activeTouches)
             {
                 int id = t.touchId;
@@ -376,7 +451,7 @@ namespace ArcadeControls
                         //[[ A finger that lands on a button belongs to the button.
                         //   Without this the tap also starts a look drag, and the
                         //   view lurches every time a door is opened. ]]
-                        if (OverButtons(at))
+                        if (OverButtons(at) || InHudBand(at))
                         {
                             break;
                         }
@@ -430,6 +505,74 @@ namespace ArcadeControls
                             EndLook();
                         }
                         break;
+                }
+            }
+        }
+
+        private const int MouseMoveId = 998;
+        private const int MouseLookId = 999;
+
+        /// <summary>Drives the same sticks from a held mouse button, for the desktop.</summary>
+        private void Mouse()
+        {
+            var mouse = UnityEngine.InputSystem.Mouse.current;
+            if (mouse == null)
+            {
+                return;
+            }
+            Vector2 at = mouse.position.ReadValue();
+            bool held = mouse.leftButton.isPressed;
+
+            //[[ Held rather than pressed-this-frame: in the Editor the first click
+            //   into a Game view is consumed by focus, and a first-frame test would
+            //   swallow the gesture that starts the stick. ]]
+            if (held && _moveFinger == -1 && _lookFinger == -1
+                && !OverButtons(at) && !InHudBand(at))
+            {
+                if (at.x < Screen.width * 0.5f)
+                {
+                    _moveFinger = MouseMoveId;
+                    _moveOrigin = at;
+                    PlaceRing(_stickBase, at);
+                }
+                else
+                {
+                    _lookFinger = MouseLookId;
+                    _lookOrigin = at;
+                    _lookLast = at;
+                    _lookCarry = Vector2.zero;
+                    _lookMoved = false;
+                    if (_lookStyle == LookStyle.Stick)
+                    {
+                        PlaceRing(_lookBase, at);
+                    }
+                }
+            }
+
+            if (_moveFinger == MouseMoveId)
+            {
+                if (held)
+                {
+                    Push(at - _moveOrigin);
+                }
+                else
+                {
+                    EndMove();
+                }
+            }
+            if (_lookFinger == MouseLookId)
+            {
+                if (!held)
+                {
+                    EndLook();
+                }
+                else if (_lookStyle == LookStyle.Stick)
+                {
+                    PushLook(at - _lookOrigin);
+                }
+                else
+                {
+                    Drag(at);
                 }
             }
         }
@@ -709,9 +852,7 @@ namespace ArcadeControls
             Round(_stickBase, d);
             if (_moveFinger == -1)
             {
-                _stickBase.style.top = StyleKeyword.Null;
-                _stickBase.style.left = reach * 0.6f;
-                _stickBase.style.bottom = reach * 0.6f;
+                RestRing(_stickBase, right: false);
             }
 
             float k = reach * 0.78f;
@@ -744,8 +885,10 @@ namespace ArcadeControls
             //[[ Above the look ring when there is one, because both want the
             //   bottom-right corner and a button under a resting ring is a button a
             //   thumb reaches for and misses. ]]
-            _buttonRow.style.right = reach * 0.6f;
-            _buttonRow.style.bottom = _lookBase != null ? reach * 2.9f : reach * 0.6f;
+            Vector4 safe = SafeInset;
+            _buttonRow.style.right = reach * 0.6f + safe.y;
+            _buttonRow.style.bottom =
+                (_lookBase != null ? reach * 2.9f : reach * 0.6f) + safe.z;
             //[[ A centimetre across at minimum: the size a finger hits without
             //   looking, and the number every platform's own guidance lands on. A
             //   fraction of the screen gets it wrong on a phone and on a tablet in
@@ -759,6 +902,13 @@ namespace ArcadeControls
                 el.style.fontSize = Mathf.Max(11f, w * 0.26f);
                 Round(el, w);
             }
+        }
+
+        /// <summary>Is this touch up where the host's own HUD lives?</summary>
+        private bool InHudBand(Vector2 screenPoint)
+        {
+            return HudBandTop > 0f
+                && screenPoint.y > Screen.height * (1f - HudBandTop);
         }
 
         /// <summary>Is this touch inside the button row, which owns its own taps?</summary>
@@ -824,17 +974,18 @@ namespace ArcadeControls
                 return;
             }
             float reach = Reach * PanelScale;
+            Vector4 safe = SafeInset;
             ring.style.top = StyleKeyword.Null;
-            ring.style.bottom = reach * 0.6f;
+            ring.style.bottom = reach * 0.6f + safe.z;
             if (right)
             {
                 ring.style.left = StyleKeyword.Null;
-                ring.style.right = reach * 0.6f;
+                ring.style.right = reach * 0.6f + safe.y;
             }
             else
             {
                 ring.style.right = StyleKeyword.Null;
-                ring.style.left = reach * 0.6f;
+                ring.style.left = reach * 0.6f + safe.x;
             }
             ring.style.opacity = 0.30f;
         }
