@@ -54,6 +54,41 @@ namespace ArcadeControls
         /// <summary>Is the stick pushed far enough over to be a run?</summary>
         public bool Sprint { get; private set; }
 
+        /// <summary>
+        /// How far the LOOK stick is pushed, -1..1 — for hosts that turn at a rate
+        /// rather than by a displacement. Always zero in <see cref="LookStyle.Drag"/>.
+        /// </summary>
+        /// <remarks>
+        /// Multiply by your degrees-per-second and by <c>Time.deltaTime</c>.
+        /// </remarks>
+        public Vector2 LookStick { get; private set; }
+
+        /// <summary>How the right hand turns the view.</summary>
+        /// <remarks>
+        /// <para>
+        /// <b>Two schemes, because two shipped games disagree and both are right.</b>
+        /// A drag is a displacement and can reuse a mouse pipeline whole, which is
+        /// what a game with no touch history should start from. A stick turns at a
+        /// rate, holds a turn without the thumb travelling, and is what a player who
+        /// already owns the game has in their hands.
+        /// </para>
+        /// <para>
+        /// <b>This exists so that sharing this module is not a gameplay change.</b>
+        /// Maze is on the App Store with a look stick; taking that away to make one
+        /// code path would be shipping a different game to people who bought this
+        /// one. The physical sizing, the dead zones and the sprint hysteresis are
+        /// the improvements worth spreading, and none of them is a scheme.
+        /// </para>
+        /// </remarks>
+        public enum LookStyle
+        {
+            /// <summary>Swipe to turn. Publishes <see cref="LookPixels"/>.</summary>
+            Drag = 0,
+
+            /// <summary>A second floating stick. Publishes <see cref="LookStick"/>.</summary>
+            Stick = 1,
+        }
+
         /// <summary>Is there a touchscreen to control this with?</summary>
         /// <remarks>
         /// <para>
@@ -223,9 +258,14 @@ namespace ArcadeControls
         private readonly List<UnityEngine.UIElements.Button> _buttons =
             new List<UnityEngine.UIElements.Button>();
 
+        private readonly LookStyle _lookStyle;
+        private VisualElement _lookBase;
+        private VisualElement _lookKnob;
+
         private int _moveFinger = -1;
         private int _lookFinger = -1;
         private Vector2 _moveOrigin;
+        private Vector2 _lookOrigin;
         private Vector2 _lookLast;
         private Vector2 _lookCarry;
         private bool _lookMoved;
@@ -246,8 +286,16 @@ namespace ArcadeControls
         /// </param>
         public TouchSticks(VisualElement panelRoot, IList<Button> buttons,
                            float hostDegreesPerPixel)
+            : this(panelRoot, buttons, hostDegreesPerPixel, LookStyle.Drag)
+        {
+        }
+
+        /// <param name="look">Swipe to turn, or a second stick.</param>
+        public TouchSticks(VisualElement panelRoot, IList<Button> buttons,
+                           float hostDegreesPerPixel, LookStyle look)
         {
             _root = panelRoot;
+            _lookStyle = look;
             _lookGain = LookGain(hostDegreesPerPixel);
             //[[ Enabled here rather than assumed: `activeTouches` is empty and stays
             //   empty until Enhanced Touch is switched on, and nothing says so. ]]
@@ -287,14 +335,19 @@ namespace ArcadeControls
                         {
                             _moveFinger = id;
                             _moveOrigin = at;
-                            PlaceStick(at);
+                            PlaceRing(_stickBase, at);
                         }
                         else if (at.x >= Screen.width * 0.5f && _lookFinger == -1)
                         {
                             _lookFinger = id;
                             _lookLast = at;
+                            _lookOrigin = at;
                             _lookCarry = Vector2.zero;
                             _lookMoved = false;
+                            if (_lookStyle == LookStyle.Stick)
+                            {
+                                PlaceRing(_lookBase, at);
+                            }
                         }
                         break;
 
@@ -306,7 +359,14 @@ namespace ArcadeControls
                         }
                         else if (id == _lookFinger)
                         {
-                            Drag(at);
+                            if (_lookStyle == LookStyle.Stick)
+                            {
+                                PushLook(at - _lookOrigin);
+                            }
+                            else
+                            {
+                                Drag(at);
+                            }
                         }
                         break;
 
@@ -318,7 +378,7 @@ namespace ArcadeControls
                         }
                         else if (id == _lookFinger)
                         {
-                            _lookFinger = -1;
+                            EndLook();
                         }
                         break;
                 }
@@ -329,7 +389,7 @@ namespace ArcadeControls
         public void Release()
         {
             EndMove();
-            _lookFinger = -1;
+            EndLook();
             LookPixels = Vector2.zero;
         }
 
@@ -339,6 +399,10 @@ namespace ArcadeControls
             if (_stickBase != null)
             {
                 _stickBase.style.display = on ? DisplayStyle.Flex : DisplayStyle.None;
+            }
+            if (_lookBase != null)
+            {
+                _lookBase.style.display = on ? DisplayStyle.Flex : DisplayStyle.None;
             }
             if (_buttonRow != null)
             {
@@ -382,7 +446,7 @@ namespace ArcadeControls
             {
                 Move = Vector2.zero;
                 Sprint = false;
-                Knob(Vector2.zero);
+                Knob(_stickKnob, Vector2.zero);
                 return;
             }
             //[[ Remapped FROM the dead zone, so the first millimetre past it is a
@@ -400,7 +464,7 @@ namespace ArcadeControls
             Vector2 dir = delta / mag;
             Move = dir * eased;
             Sprint = amount >= (Sprint ? SprintOff : SprintOn);
-            Knob(dir * Mathf.Min(mag, Reach));
+            Knob(_stickKnob, dir * Mathf.Min(mag, Reach));
         }
 
         private void Drag(Vector2 at)
@@ -432,20 +496,45 @@ namespace ArcadeControls
             LookPixels += step * _lookGain;
         }
 
+        /// <summary>The look STICK: a deflection, curved for precision near centre.</summary>
+        /// <remarks>
+        /// The 1.5 power is maze's own, kept rather than re-derived: at small
+        /// deflections it turns slower than linear, which is what makes lining up on
+        /// a doorway possible with a thumb, and full deflection is unchanged so the
+        /// top speed a player is used to is the top speed they get.
+        /// </remarks>
+        private void PushLook(Vector2 delta)
+        {
+            float mag = delta.magnitude;
+            if (mag < Dead)
+            {
+                LookStick = Vector2.zero;
+                Knob(_lookKnob, Vector2.zero);
+                return;
+            }
+            float amount = Mathf.Clamp01((Mathf.Min(mag, Reach) - Dead) / (Reach - Dead));
+            Vector2 dir = delta / mag;
+            LookStick = dir * Mathf.Pow(amount, 1.5f);
+            Knob(_lookKnob, dir * Mathf.Min(mag, Reach));
+        }
+
+        private void EndLook()
+        {
+            _lookFinger = -1;
+            LookStick = Vector2.zero;
+            _lookMoved = false;
+            _lookCarry = Vector2.zero;
+            Knob(_lookKnob, Vector2.zero);
+            RestRing(_lookBase, right: true);
+        }
+
         private void EndMove()
         {
             _moveFinger = -1;
             Move = Vector2.zero;
             Sprint = false;
-            Knob(Vector2.zero);
-            if (_stickBase != null)
-            {
-                float reach = Reach * PanelScale;
-                _stickBase.style.top = StyleKeyword.Null;
-                _stickBase.style.left = reach * 0.6f;
-                _stickBase.style.bottom = reach * 0.6f;
-                _stickBase.style.opacity = 0.30f;
-            }
+            Knob(_stickKnob, Vector2.zero);
+            RestRing(_stickBase, right: false);
         }
 
         // ── The visuals ───────────────────────────────────────────────────────
@@ -469,6 +558,26 @@ namespace ArcadeControls
             Border(_stickKnob, new Color(1f, 1f, 1f, 0.48f), 2f);
             _stickBase.Add(_stickKnob);
             _root.Add(_stickBase);
+
+            //[[ The look ring exists only in Stick mode. A drag host must not get a
+            //   circle drawn where no circle does anything -- an affordance for a
+            //   control that is not there teaches the wrong gesture, which is worse
+            //   than an unmarked one that works. ]]
+            if (_lookStyle == LookStyle.Stick)
+            {
+                _lookBase = new VisualElement { name = "touch-look", pickingMode = PickingMode.Ignore };
+                _lookBase.style.position = Position.Absolute;
+                _lookBase.style.backgroundColor = new Color(1f, 1f, 1f, 0.06f);
+                Border(_lookBase, new Color(1f, 1f, 1f, 0.30f), 2f);
+                _lookBase.style.opacity = 0.30f;
+
+                _lookKnob = new VisualElement { name = "touch-look-knob", pickingMode = PickingMode.Ignore };
+                _lookKnob.style.position = Position.Absolute;
+                _lookKnob.style.backgroundColor = new Color(1f, 1f, 1f, 0.24f);
+                Border(_lookKnob, new Color(1f, 1f, 1f, 0.48f), 2f);
+                _lookBase.Add(_lookKnob);
+                _root.Add(_lookBase);
+            }
 
             if (buttons != null)
             {
@@ -555,12 +664,31 @@ namespace ArcadeControls
             _stickKnob.style.top = reach - k * 0.5f;
             Round(_stickKnob, k);
 
+            if (_lookBase != null)
+            {
+                _lookBase.style.width = d;
+                _lookBase.style.height = d;
+                Round(_lookBase, d);
+                if (_lookFinger == -1)
+                {
+                    RestRing(_lookBase, right: true);
+                }
+                _lookKnob.style.width = k;
+                _lookKnob.style.height = k;
+                _lookKnob.style.left = reach - k * 0.5f;
+                _lookKnob.style.top = reach - k * 0.5f;
+                Round(_lookKnob, k);
+            }
+
             if (_buttonRow == null)
             {
                 return;
             }
+            //[[ Above the look ring when there is one, because both want the
+            //   bottom-right corner and a button under a resting ring is a button a
+            //   thumb reaches for and misses. ]]
             _buttonRow.style.right = reach * 0.6f;
-            _buttonRow.style.bottom = reach * 0.6f;
+            _buttonRow.style.bottom = _lookBase != null ? reach * 2.9f : reach * 0.6f;
             //[[ A centimetre across at minimum: the size a finger hits without
             //   looking, and the number every platform's own guidance lands on. A
             //   fraction of the screen gets it wrong on a phone and on a tablet in
@@ -600,31 +728,58 @@ namespace ArcadeControls
             return r.Contains(p);
         }
 
-        private void PlaceStick(Vector2 screenPoint)
+        /// <summary>Brings a ring to the thumb, so nothing has to be aimed for.</summary>
+        private void PlaceRing(VisualElement ring, Vector2 screenPoint)
         {
-            if (_stickBase == null)
+            if (ring == null)
             {
                 return;
             }
             Vector2 p = ToPanel(screenPoint);
-            float d = _stickBase.worldBound.width > 1f
-                ? _stickBase.worldBound.width
+            float d = ring.worldBound.width > 1f
+                ? ring.worldBound.width
                 : Reach * PanelScale * 2f;
-            _stickBase.style.bottom = StyleKeyword.Null;
-            _stickBase.style.left = p.x - d * 0.5f;
-            _stickBase.style.top = p.y - d * 0.5f;
-            _stickBase.style.opacity = 0.85f;
+            //[[ Cleared, because a ring at rest is anchored to its own corner and an
+            //   element with both edges pinned is stretched rather than moved. ]]
+            ring.style.bottom = StyleKeyword.Null;
+            ring.style.right = StyleKeyword.Null;
+            ring.style.left = p.x - d * 0.5f;
+            ring.style.top = p.y - d * 0.5f;
+            ring.style.opacity = 0.85f;
         }
 
-        private void Knob(Vector2 screenOffset)
+        /// <summary>Puts a ring back in its resting corner.</summary>
+        private void RestRing(VisualElement ring, bool right)
         {
-            if (_stickKnob == null)
+            if (ring == null)
+            {
+                return;
+            }
+            float reach = Reach * PanelScale;
+            ring.style.top = StyleKeyword.Null;
+            ring.style.bottom = reach * 0.6f;
+            if (right)
+            {
+                ring.style.left = StyleKeyword.Null;
+                ring.style.right = reach * 0.6f;
+            }
+            else
+            {
+                ring.style.right = StyleKeyword.Null;
+                ring.style.left = reach * 0.6f;
+            }
+            ring.style.opacity = 0.30f;
+        }
+
+        private void Knob(VisualElement knob, Vector2 screenOffset)
+        {
+            if (knob == null)
             {
                 return;
             }
             //[[ Y flips: the screen counts up and the panel counts down. ]]
             float s = PanelScale;
-            _stickKnob.style.translate = new StyleTranslate(
+            knob.style.translate = new StyleTranslate(
                 new Translate(screenOffset.x * s, -screenOffset.y * s));
         }
 
