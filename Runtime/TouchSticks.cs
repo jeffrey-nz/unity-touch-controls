@@ -290,6 +290,55 @@ namespace ArcadeControls
         {
         }
 
+        /// <summary>
+        /// Use art the host has already authored, instead of the plain rings this
+        /// draws for itself.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <b>A shared control must not impose a look.</b> One of the two games here
+        /// arrived with its joystick already in UXML, styled in its own stylesheet
+        /// to match a medieval HUD; the other had nothing and wants a ring. A module
+        /// that can only draw its own would force the first to choose between its
+        /// appearance and these improvements, which is not a choice worth offering.
+        /// </para>
+        /// <para>
+        /// Call before the first <see cref="Tick"/>. Any element passed as null is
+        /// drawn by this class as usual, so a host can adopt the move stick and let
+        /// the look ring be generated, or the other way about.
+        /// </para>
+        /// </remarks>
+        public void Adopt(VisualElement moveBase, VisualElement moveKnob,
+                          VisualElement lookBase, VisualElement lookKnob)
+        {
+            Swap(ref _stickBase, moveBase);
+            Swap(ref _stickKnob, moveKnob);
+            Swap(ref _lookBase, lookBase);
+            Swap(ref _lookKnob, lookKnob);
+            _adopted = true;
+            //[[ The host's own stylesheet owns every size from here. Re-running the
+            //   physical sizing over adopted art would overwrite exactly what the
+            //   host adopted it to keep, so ApplySizes reads this and does the
+            //   placement only. ]]
+            ApplySizes();
+        }
+
+        private static void Swap(ref VisualElement mine, VisualElement theirs)
+        {
+            if (theirs == null)
+            {
+                return;
+            }
+            if (mine != null && mine.parent != null)
+            {
+                mine.RemoveFromHierarchy();
+            }
+            mine = theirs;
+            mine.pickingMode = PickingMode.Ignore;
+        }
+
+        private bool _adopted;
+
         /// <param name="look">Swipe to turn, or a second stick.</param>
         public TouchSticks(VisualElement panelRoot, IList<Button> buttons,
                            float hostDegreesPerPixel, LookStyle look)
@@ -647,6 +696,14 @@ namespace ArcadeControls
             float reach = Reach * s;
             float d = reach * 2f;
 
+            //[[ Adopted art keeps every size its own stylesheet gave it; only where
+            //   the rings REST is still this class's business, and even that is left
+            //   alone when the host has laid them out. ]]
+            if (_adopted)
+            {
+                return;
+            }
+
             _stickBase.style.width = d;
             _stickBase.style.height = d;
             Round(_stickBase, d);
@@ -751,8 +808,19 @@ namespace ArcadeControls
         /// <summary>Puts a ring back in its resting corner.</summary>
         private void RestRing(VisualElement ring, bool right)
         {
-            if (ring == null)
+            if (ring == null || _adopted)
             {
+                //[[ An adopted ring returns to where its stylesheet puts it, which
+                //   is what clearing the inline overrides does. Writing our own
+                //   corner would move a host's carefully placed art on first
+                //   release. ]]
+                if (ring != null)
+                {
+                    ring.style.left = StyleKeyword.Null;
+                    ring.style.top = StyleKeyword.Null;
+                    ring.style.right = StyleKeyword.Null;
+                    ring.style.bottom = StyleKeyword.Null;
+                }
                 return;
             }
             float reach = Reach * PanelScale;
