@@ -120,18 +120,13 @@ namespace ArcadeControls
         /// </remarks>
         public static float DotsPerCm
         {
-            get { return (Screen.dpi > 1f ? Screen.dpi : 160f) / 2.54f; }
+            get { return TouchResponse.DotsPerCm(Screen.dpi); }
         }
 
         /// <summary>Screen diagonal in inches, for telling a phone from a tablet.</summary>
         public static float DiagonalInches
         {
-            get
-            {
-                float dpi = Screen.dpi > 1f ? Screen.dpi : 160f;
-                return Mathf.Sqrt(Screen.width * (float)Screen.width
-                                + Screen.height * (float)Screen.height) / dpi;
-            }
+            get { return TouchResponse.Diagonal(Screen.width, Screen.height, Screen.dpi); }
         }
 
         /// <summary>Is this a tablet rather than a phone?</summary>
@@ -171,6 +166,21 @@ namespace ArcadeControls
         //   stick nudges the view a degree or two -- which reads as drift, and drift
         //   in a first-person view reads as the game being broken. ]]
         private const float LookDeadCm = 0.12f;
+
+        //[[ HOW VISIBLE A RESTING RING IS, and 0.30 was too little to find.
+        //
+        //   The first frame ever captured of these controls has the walk ring over a
+        //   lit corridor wall, and it is very nearly invisible -- a player who does
+        //   not already know there is a stick there has no way to learn it. That is
+        //   the one thing a control cannot afford to be, and it is invisible for the
+        //   ordinary reason: the ring is white at low alpha and so is the wall.
+        //
+        //   Raised, and given a dark fill rather than a near-transparent one, so it
+        //   reads as a shape against a light background as well as a dark one. Still
+        //   well under the active value, because a control a thumb is not touching
+        //   should recede -- the frame is the game, not the HUD. ]]
+        private const float RestOpacity = 0.55f;
+        private const float ActiveOpacity = 0.9f;
 
         //[[ Sprint engages high and releases lower, because a thumb held at the edge
         //   of a stick wanders by a few percent and a single threshold makes that
@@ -241,8 +251,7 @@ namespace ArcadeControls
         /// </remarks>
         public static float LookGain(float hostDegreesPerPixel)
         {
-            float wantDegreesPerDot = LookDegreesPerCm / DotsPerCm;
-            return wantDegreesPerDot / Mathf.Max(0.0001f, hostDegreesPerPixel);
+            return TouchResponse.LookGain(hostDegreesPerPixel, LookDegreesPerCm, DotsPerCm);
         }
 
         private float Reach { get { return StickReachCm * DotsPerCm; } }
@@ -435,48 +444,74 @@ namespace ArcadeControls
             //
             //   Ids well outside the range a real touch uses, so the two paths can
             //   share every branch below without a mode flag. ]]
-            if (ETouch.activeTouches.Count == 0)
-            {
-                Mouse();
-                return;
-            }
+            //[[ ...and it runs at the END of this method, not here. The version that
+            //   ran here returned early, and that return is the worst defect this
+            //   module has had -- see the note beside the call. ]]
+
+            //[[ WHAT IS STILL DOWN, RECONCILED AFTER THE LOOP -- see the note at
+            //   the end of this method. ]]
+            _seen.Clear();
 
             foreach (ETouch t in ETouch.activeTouches)
             {
                 int id = t.touchId;
                 Vector2 at = t.screenPosition;
+
+                //[[ IN PROGRESS IS THE QUESTION, NOT WHICH PHASE.
+                //
+                //   `activeTouches` still lists a finger in the frame it lifts, and
+                //   the phase it carries there is not reliably `Ended` -- an injected
+                //   touch reads `Stationary` after a move and after a release alike,
+                //   so a switch on the phase drove the stick with a finger that was
+                //   already off the glass and then never released it. Two rounds of
+                //   this were spent reasoning about phases; `isInProgress` is the
+                //   property that means what the code needs and it is one call. ]]
+                if (!t.isInProgress)
+                {
+                    continue;
+                }
+                _seen.Add(id);
                 switch (t.phase)
                 {
                     case ETouchPhase.Began:
-                        //[[ A finger that lands on a button belongs to the button.
-                        //   Without this the tap also starts a look drag, and the
-                        //   view lurches every time a door is opened. ]]
-                        if (OverButtons(at) || InHudBand(at))
-                        {
-                            break;
-                        }
-                        if (at.x < Screen.width * 0.5f && _moveFinger == -1)
-                        {
-                            _moveFinger = id;
-                            _moveOrigin = at;
-                            PlaceRing(_stickBase, at);
-                        }
-                        else if (at.x >= Screen.width * 0.5f && _lookFinger == -1)
-                        {
-                            _lookFinger = id;
-                            _lookLast = at;
-                            _lookOrigin = at;
-                            _lookCarry = Vector2.zero;
-                            _lookMoved = false;
-                            if (_lookStyle == LookStyle.Stick)
-                            {
-                                PlaceRing(_lookBase, at);
-                            }
-                        }
-                        break;
-
                     case ETouchPhase.Moved:
                     case ETouchPhase.Stationary:
+                        //[[ A FINGER IS CLAIMED WHENEVER IT IS FIRST SEEN, NOT ONLY
+                        //   IN THE FRAME IT BEGAN.
+                        //
+                        //   This case used to be `Began` alone, which reads as
+                        //   obviously correct and is a live defect: `Began` lasts one
+                        //   frame, so if `Tick` does not run in that exact frame the
+                        //   touch is never claimed and the stick stays dead until the
+                        //   player lifts and touches again. Everything downstream is
+                        //   fine; the finger simply never enters.
+                        //
+                        //   NOT HYPOTHETICAL. A phone running this ship at 30 fps
+                        //   while it streams a 25 MB scene drops frames exactly when
+                        //   a player first reaches for the controls, and a walkabout
+                        //   that begins during a hitch would have a dead stick with
+                        //   no way to discover why. It was found by an injected touch
+                        //   arriving as `Stationary` -- the test harness has the same
+                        //   one-frame gap by construction, which is the luckiest
+                        //   thing about it.
+                        //
+                        //   So: claim any in-progress touch this class does not
+                        //   already hold. A floating stick centres wherever the thumb
+                        //   is, so a late claim costs nothing -- the origin is simply
+                        //   where the finger is now.
+                        //
+                        //   REJECTIONS ARE REMEMBERED, because they have to be. The
+                        //   guard below refuses a finger that landed on a button or
+                        //   in the HUD band; under `Began` that decision was made once
+                        //   and the touch never considered again. Claiming on every
+                        //   phase would re-offer the same finger a frame later, one
+                        //   pixel outside the button, and the view would lurch on
+                        //   every door after all. ]]
+                        if (id != _moveFinger && id != _lookFinger)
+                        {
+                            Claim(id, at);
+                        }
+
                         if (id == _moveFinger)
                         {
                             Push(at - _moveOrigin);
@@ -504,8 +539,63 @@ namespace ArcadeControls
                         {
                             EndLook();
                         }
+                        //[[ And it stops being refused, so the id can be reused. ]]
+                        _ignored.Remove(id);
                         break;
                 }
+            }
+
+            //[[ A FINGER THAT IS NO LONGER THERE HAS LET GO, AND THAT IS NOT READ
+            //   OFF AN EVENT.
+            //
+            //   The `Ended` case above is the tidy path and it cannot be the only
+            //   one. `Ended` lasts a single frame exactly like `Began` did, so a
+            //   `Tick` that misses it leaves the stick holding its last push -- and
+            //   the last push is a direction the player is still walking in, with the
+            //   thumb off the glass and no way to stop but to touch and lift again.
+            //
+            //   This is the same defect as the claim-only-on-Began one and strictly
+            //   worse: failing to START moving is obvious and recoverable, and
+            //   failing to STOP is neither. Both were invisible to every screenshot
+            //   taken of this game and both were found by an injected touch in a
+            //   test that takes a second to run.
+            //
+            //   So the claimed fingers are reconciled against what is actually down.
+            //   An id that was not in `activeTouches` this frame is gone, whatever
+            //   phase it left by, whether or not this method saw it go. ]]
+            if (_moveFinger != -1 && _moveFinger != MouseMoveId
+                && !_seen.Contains(_moveFinger))
+            {
+                EndMove();
+            }
+            if (_lookFinger != -1 && _lookFinger != MouseLookId
+                && !_seen.Contains(_lookFinger))
+            {
+                EndLook();
+            }
+            _ignored.RemoveWhere(id => !_seen.Contains(id));
+
+            //[[ THE MOUSE COMES LAST, AND IT USED TO COME FIRST WITH A `return`.
+            //
+            //   That early return is the worst defect this module has had. When every
+            //   finger lifts, `activeTouches` is EMPTY -- which is exactly the
+            //   condition the mouse branch tested for -- so lifting your only finger
+            //   skipped the reconcile above and left the stick holding its last push.
+            //   A player who let go kept walking, with nothing on screen explaining
+            //   why and no gesture that would stop it.
+            //
+            //   It survived a device build, a simulator session and four rounds of
+            //   screenshots, because a photograph of a corridor cannot show that the
+            //   player is still moving through it. `LiftingTheFingerStopsTheWalkDead`
+            //   showed it in a second.
+            //
+            //   Ordered rather than branched: the fingers are read and reconciled
+            //   first, and the mouse only stands in when nothing is under a finger.
+            //   Its own ids are exempt from the reconcile above because they are not
+            //   touches and can never appear in `activeTouches`. ]]
+            if (ETouch.activeTouches.Count == 0)
+            {
+                Mouse();
             }
         }
 
@@ -577,12 +667,63 @@ namespace ArcadeControls
             }
         }
 
+        /// <summary>
+        /// Gives an unclaimed finger to whichever stick its side of the screen owns.
+        /// </summary>
+        /// <remarks>
+        /// Refusals are recorded rather than recomputed: a finger that landed on a
+        /// button belongs to the button for its whole life, and asking the question
+        /// again next frame would hand it to a stick the moment it slid a pixel clear.
+        /// </remarks>
+        private void Claim(int id, Vector2 at)
+        {
+            if (_ignored.Contains(id))
+            {
+                return;
+            }
+            if (OverButtons(at) || InHudBand(at))
+            {
+                _ignored.Add(id);
+                return;
+            }
+            if (at.x < Screen.width * 0.5f)
+            {
+                if (_moveFinger != -1)
+                {
+                    return;
+                }
+                _moveFinger = id;
+                _moveOrigin = at;
+                PlaceRing(_stickBase, at);
+            }
+            else
+            {
+                if (_lookFinger != -1)
+                {
+                    return;
+                }
+                _lookFinger = id;
+                _lookLast = at;
+                _lookOrigin = at;
+                _lookCarry = Vector2.zero;
+                _lookMoved = false;
+                if (_lookStyle == LookStyle.Stick)
+                {
+                    PlaceRing(_lookBase, at);
+                }
+            }
+        }
+
+        private readonly HashSet<int> _ignored = new HashSet<int>();
+        private readonly HashSet<int> _seen = new HashSet<int>();
+
         /// <summary>Drops every finger — for a pause, a menu, a scene change.</summary>
         public void Release()
         {
             EndMove();
             EndLook();
             LookPixels = Vector2.zero;
+            _ignored.Clear();
         }
 
         /// <summary>Shows or hides the controls, dropping any finger on the way out.</summary>
@@ -633,29 +774,20 @@ namespace ArcadeControls
 
         private void Push(Vector2 delta)
         {
+            //[[ The arithmetic is TouchResponse's, so a test can reach it without a
+            //   finger. This method is the plumbing: read the finger, ask, apply. ]]
             float mag = delta.magnitude;
-            if (mag < Dead)
+            float amount = TouchResponse.Deflection(mag, Reach, Dead);
+            if (amount <= 0f)
             {
                 Move = Vector2.zero;
                 Sprint = false;
                 Knob(_stickKnob, Vector2.zero);
                 return;
             }
-            //[[ Remapped FROM the dead zone, so the first millimetre past it is a
-            //   crawl rather than a jump to a quarter speed. ]]
-            float amount = Mathf.Clamp01((Mathf.Min(mag, Reach) - Dead) / (Reach - Dead));
-
-            //[[ Eased, because the useful half of a walk stick is the slow half.
-            //   Squaring is too much -- it makes the first two thirds of the travel
-            //   feel dead -- and linear gives no fine control at all when the whole
-            //   range is thirteen millimetres. 1.4 is the compromise, and it leaves
-            //   full deflection at exactly full speed, which linear also does and a
-            //   normalised curve would not. ]]
-            float eased = Mathf.Pow(amount, 1.4f);
-
             Vector2 dir = delta / mag;
-            Move = dir * eased;
-            Sprint = amount >= (Sprint ? SprintOff : SprintOn);
+            Move = dir * TouchResponse.Walk(amount);
+            Sprint = TouchResponse.Sprinting(Sprint, amount, SprintOn, SprintOff);
             Knob(_stickKnob, dir * Mathf.Min(mag, Reach));
         }
 
@@ -698,15 +830,15 @@ namespace ArcadeControls
         private void PushLook(Vector2 delta)
         {
             float mag = delta.magnitude;
-            if (mag < Dead)
+            float amount = TouchResponse.Deflection(mag, Reach, Dead);
+            if (amount <= 0f)
             {
                 LookStick = Vector2.zero;
                 Knob(_lookKnob, Vector2.zero);
                 return;
             }
-            float amount = Mathf.Clamp01((Mathf.Min(mag, Reach) - Dead) / (Reach - Dead));
             Vector2 dir = delta / mag;
-            LookStick = dir * Mathf.Pow(amount, 1.5f);
+            LookStick = dir * TouchResponse.Look(amount);
             Knob(_lookKnob, dir * Mathf.Min(mag, Reach));
         }
 
@@ -740,9 +872,9 @@ namespace ArcadeControls
 
             _stickBase = new VisualElement { name = "touch-stick", pickingMode = PickingMode.Ignore };
             _stickBase.style.position = Position.Absolute;
-            _stickBase.style.backgroundColor = new Color(1f, 1f, 1f, 0.06f);
-            Border(_stickBase, new Color(1f, 1f, 1f, 0.30f), 2f);
-            _stickBase.style.opacity = 0.30f;
+            _stickBase.style.backgroundColor = new Color(0f, 0f, 0f, 0.22f);
+            Border(_stickBase, new Color(1f, 1f, 1f, 0.55f), 2f);
+            _stickBase.style.opacity = RestOpacity;
 
             _stickKnob = new VisualElement { name = "touch-knob", pickingMode = PickingMode.Ignore };
             _stickKnob.style.position = Position.Absolute;
@@ -759,9 +891,9 @@ namespace ArcadeControls
             {
                 _lookBase = new VisualElement { name = "touch-look", pickingMode = PickingMode.Ignore };
                 _lookBase.style.position = Position.Absolute;
-                _lookBase.style.backgroundColor = new Color(1f, 1f, 1f, 0.06f);
-                Border(_lookBase, new Color(1f, 1f, 1f, 0.30f), 2f);
-                _lookBase.style.opacity = 0.30f;
+                _lookBase.style.backgroundColor = new Color(0f, 0f, 0f, 0.22f);
+                Border(_lookBase, new Color(1f, 1f, 1f, 0.55f), 2f);
+                _lookBase.style.opacity = RestOpacity;
 
                 _lookKnob = new VisualElement { name = "touch-look-knob", pickingMode = PickingMode.Ignore };
                 _lookKnob.style.position = Position.Absolute;
@@ -952,7 +1084,7 @@ namespace ArcadeControls
             ring.style.right = StyleKeyword.Null;
             ring.style.left = p.x - d * 0.5f;
             ring.style.top = p.y - d * 0.5f;
-            ring.style.opacity = 0.85f;
+            ring.style.opacity = ActiveOpacity;
         }
 
         /// <summary>Puts a ring back in its resting corner.</summary>
@@ -987,7 +1119,7 @@ namespace ArcadeControls
                 ring.style.right = StyleKeyword.Null;
                 ring.style.left = reach * 0.6f + safe.x;
             }
-            ring.style.opacity = 0.30f;
+            ring.style.opacity = RestOpacity;
         }
 
         private void Knob(VisualElement knob, Vector2 screenOffset)
@@ -1006,13 +1138,7 @@ namespace ArcadeControls
         private Vector2 ToPanel(Vector2 screenPoint)
         {
             Rect root = _root != null ? _root.worldBound : Rect.zero;
-            if (root.width < 1f || root.height < 1f)
-            {
-                return screenPoint;
-            }
-            float sx = root.width / Mathf.Max(1f, Screen.width);
-            float sy = root.height / Mathf.Max(1f, Screen.height);
-            return new Vector2(screenPoint.x * sx, (Screen.height - screenPoint.y) * sy);
+            return TouchResponse.ToPanel(screenPoint, root, Screen.width, Screen.height);
         }
 
         /// <summary>Panel points per screen pixel — 1 unless the panel scales.</summary>
