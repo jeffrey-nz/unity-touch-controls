@@ -142,7 +142,7 @@ namespace ArcadeControls
         //   the short screen edge, which is 1.08 cm on an iPhone 11 and 2.6 cm on a
         //   12.9" iPad -- one twitchy, the other unreachable, from one line of code
         //   that looks resolution-independent and is not. ]]
-        private const float StickReachCm = 1.35f;
+        private const float StickReachCm = 1.15f;
 
         //[[ Under this, a finger is holding still rather than pushing. Small: the
         //   stick FLOATS to where the thumb lands, so its centre is already where
@@ -231,9 +231,30 @@ namespace ArcadeControls
             //   bottom-right. Matching width alone lets a tall screen crop the
             //   bottom row; matching height alone lets a wide one crop the compass. ]]
             panel.match = 0.5f;
+            //[[ THE AUTHORED SIZE, NOT A SMALLER ONE -- and the smaller one is a
+            //   mistake worth keeping the note for.
+            //
+            //   This quoted 760x430 against art authored for 1200x800, on the
+            //   reasoning that scaling alone preserves the desktop's proportions and
+            //   the desktop's proportions are what is wrong. The first half is true
+            //   and the conclusion does not follow: it makes EVERYTHING 1.6x its
+            //   designed share of the screen, and most of this HUD was never too
+            //   small. The minimap is authored at 22% of the panel's height and came
+            //   out at 45% -- half the screen, for a dial. The verdict was "too big
+            //   and clunky" and it was right.
+            //
+            //   What was actually too small is TEXT, and only the smallest of it:
+            //   nineteen classes at 8-10px against a top end of 30. A single scale
+            //   cannot fix one without inflating the other, so it does not try. The
+            //   panel now reproduces the authored layout and `ShipHud.uss` raises
+            //   those nineteen under `.touch`, which is the only place that knows
+            //   which text is a caption and which is a title.
+            //
+            //   A tablet quotes larger still, so a 13-inch screen is not asked to
+            //   give a phone's share of itself to the HUD. ]]
             panel.referenceResolution = Tablet
-                ? new Vector2Int(1000, 660)
-                : new Vector2Int(760, 430);
+                ? new Vector2Int(1400, 933)
+                : new Vector2Int(1200, 800);
             Debug.Log($"[TouchSticks] panel fitted: {(Tablet ? "tablet" : "phone")}, "
                     + $"{DiagonalInches:0.0}\" at {Screen.dpi:0} dpi, "
                     + $"reference {panel.referenceResolution.x}×{panel.referenceResolution.y}.");
@@ -1025,7 +1046,10 @@ namespace ArcadeControls
             //   looking, and the number every platform's own guidance lands on. A
             //   fraction of the screen gets it wrong on a phone and on a tablet in
             //   opposite directions. ]]
-            float w = Mathf.Max(1.0f * DotsPerCm * s, reach * 1.05f);
+            //[[ 0.85 cm, down from a centimetre. The guidance number is a MINIMUM
+            //   for a target you must not miss; these three sit in a corner with
+            //   nothing near them and were reading as furniture at full size. ]]
+            float w = Mathf.Max(0.85f * DotsPerCm * s, reach * 0.95f);
             foreach (UnityEngine.UIElements.Button el in _buttons)
             {
                 el.style.width = w;
