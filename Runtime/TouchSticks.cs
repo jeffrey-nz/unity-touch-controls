@@ -425,6 +425,25 @@ namespace ArcadeControls
         /// </remarks>
         public float HudBandTop { get; set; }
 
+        /// <summary>How much of the BOTTOM of the screen the host's own HUD owns.</summary>
+        /// <remarks>
+        /// <para>
+        /// The mirror of <see cref="HudBandTop"/>, and it exists for a control that is
+        /// HELD rather than tapped. A host's tap can survive also starting a look — the
+        /// drag is over in a frame and the view barely moves. A thumb held on a throttle
+        /// lever for several seconds drives the look stick underneath it the whole time,
+        /// so the player steers and the camera swings and neither is what they asked
+        /// for.
+        /// </para>
+        /// <para>
+        /// Zero by default, so a host that never sets it behaves exactly as it did.
+        /// Set it only while the HUD in question is actually on screen: a band reserved
+        /// permanently is a third of the display that stops looking for no visible
+        /// reason.
+        /// </para>
+        /// </remarks>
+        public float HudBandBottom { get; set; }
+
         /// <param name="look">Swipe to turn, or a second stick.</param>
         public TouchSticks(VisualElement panelRoot, IList<Button> buttons,
                            float hostDegreesPerPixel, LookStyle look)
@@ -1063,8 +1082,11 @@ namespace ArcadeControls
         /// <summary>Is this touch up where the host's own HUD lives?</summary>
         private bool InHudBand(Vector2 screenPoint)
         {
-            return HudBandTop > 0f
-                && screenPoint.y > Screen.height * (1f - HudBandTop);
+            if (HudBandTop > 0f && screenPoint.y > Screen.height * (1f - HudBandTop))
+            {
+                return true;
+            }
+            return HudBandBottom > 0f && screenPoint.y < Screen.height * HudBandBottom;
         }
 
         /// <summary>Is this touch inside the button row, which owns its own taps?</summary>
