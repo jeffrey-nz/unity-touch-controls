@@ -5,7 +5,7 @@ with, a drag to look with, and a row of buttons. One assembly,
 `ArcadeControls.Runtime`, with no reference to any game.
 
 ```
-git submodule add git@github.com:jeffrey-nz/unity-touch-controls.git Assets/TouchControls
+git submodule add https://github.com/jeffrey-nz/unity-touch-controls.git Assets/TouchControls
 ```
 
 Then reference `ArcadeControls.Runtime` from the assembly that owns your HUD.
@@ -65,3 +65,7 @@ every later step passes straight through.
 ## Consumers
 
 `zombie-escape` · `maze`
+
+## Licence
+
+MIT: see [LICENSE](LICENSE).
