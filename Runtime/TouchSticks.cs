@@ -451,6 +451,7 @@ namespace ArcadeControls
             _root = panelRoot;
             _lookStyle = look;
             _lookGain = LookGain(hostDegreesPerPixel);
+            _notSeen = id => !_seen.Contains(id);
             //[[ Enabled here rather than assumed: `activeTouches` is empty and stays
             //   empty until Enhanced Touch is switched on, and nothing says so. ]]
             EnhancedTouchSupport.Enable();
@@ -613,7 +614,7 @@ namespace ArcadeControls
             {
                 EndLook();
             }
-            _ignored.RemoveWhere(id => !_seen.Contains(id));
+            _ignored.RemoveWhere(_notSeen);
 
             //[[ THE MOUSE COMES LAST, AND IT USED TO COME FIRST WITH A `return`.
             //
@@ -757,6 +758,11 @@ namespace ArcadeControls
         private readonly HashSet<int> _ignored = new HashSet<int>();
         private readonly HashSet<int> _seen = new HashSet<int>();
 
+        //[[ Built once, in the constructor. A lambda written inline in `Tick`
+        //   captures `this`, and the compiler allocates a fresh delegate for that
+        //   on every call -- one small piece of garbage every frame, forever. ]]
+        private readonly Predicate<int> _notSeen;
+
         /// <summary>Drops every finger — for a pause, a menu, a scene change.</summary>
         public void Release()
         {
@@ -794,8 +800,11 @@ namespace ArcadeControls
             {
                 return;
             }
-            foreach (UnityEngine.UIElements.Button b in
-                     _buttonRow.Query<UnityEngine.UIElements.Button>().ToList())
+            //[[ `_buttons` is exactly what the row holds, and walking it allocates
+            //   nothing. A `Query(...).ToList()` here built a new list on every call,
+            //   and a host lighting a button "while its action would do something"
+            //   calls this every frame. ]]
+            foreach (UnityEngine.UIElements.Button b in _buttons)
             {
                 if (b.text != label)
                 {
